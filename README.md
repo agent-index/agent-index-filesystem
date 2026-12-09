@@ -9,8 +9,19 @@ The `aifs_*` tools are available as built-in tools in Cowork and can be called d
 | Module | Purpose |
 |---|---|
 | `src/config.js` | Loads and validates `agent-index.json` configuration |
-| `src/errors.js` | Typed error classes (`FileNotFoundError`, `AccessDeniedError`, etc.) |
+| `src/errors.js` | Typed error classes (`FileNotFoundError`, `AccessDeniedError`, etc.), `classify403`, `responseForUnknownError` |
+| `src/session-state.js` | Pending sign-in record, saved identity, `bootstrapState`, `authStatusResponse` |
+| `src/sign-in.js` | The shared sign-in flow: `startSignIn`, `completeSignIn`, the local sign-in listener (2.4.0) |
+| `src/refresh-errors.js` | Refresh-failure classification shared by both adapters (2.4.0) |
+| `src/arg-check.js` | Argument check: an argument a tool doesn't take is refused with `INVALID_ARGS` (2.4.0) |
+| `src/path-cache.js` | Saved path lookups, written only when they changed, 30 minutes from the first save (2.4.0) |
+| `src/permissions.js` | Permission listing version 2 builders (`visible`, `listing_version`) (2.4.0) |
+| `src/trace.js` | Verbose trace (`AIFS_VERBOSE=1`) of path resolution and backend calls (2.4.0) |
+| `src/exec-util.js` | `stripDebugFields` for executor responses (2.4.0) |
+| `src/org-map.js` | Org path resolution (plain paths for org locations, 2.3.0) |
 | `src/index.js` | Library exports for adapter packages |
+
+`npm test` runs every `src/*.test.js` file. The sign-in tests start real listener processes on a free local port.
 
 ## Tool Interface
 
@@ -43,8 +54,14 @@ Each adapter implements the `BackendAdapter` interface to provide implementation
 interface BackendAdapter {
   initialize(connection: object, credentialStore: string): Promise<void>;
   getAuthStatus(): Promise<AuthStatus>;
-  startAuth(): Promise<AuthStartResult>;
-  completeAuth(authCode: string): Promise<AuthCompleteResult>;
+  // Sign-in hooks (2.4.0), used by the library's startSignIn / completeSignIn;
+  // startAuth() / completeAuth() are deprecated.
+  readonly signInProvider: { backend: string; service: string; account: string };
+  createSignIn(opts: { fresh: boolean; state: string }): Promise<{ auth_url: string; state: string; code_verifier?: string }>;
+  signInSecrets(record: object): Promise<{ state: string; code_verifier: string } | null>;
+  exchangeCode(opts: { code: string; code_verifier: string }): Promise<{ user_identity: string }>;
+  clearSignInSecrets(): Promise<void>;
+  withCredentialLock<T>(fn: () => Promise<T>): Promise<T>;
   read(path: string): Promise<string>;
   write(path: string, content: string): Promise<void>;
   list(path: string, recursive: boolean): Promise<DirectoryEntry[]>;

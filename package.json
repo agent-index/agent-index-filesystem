@@ -1,6 +1,6 @@
 {
   "name": "@agent-index/filesystem",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Agent Index Filesystem MCP Server — core framework, tool definitions, and adapter interface",
   "type": "module",
   "main": "src/index.js",
@@ -12,7 +12,15 @@
     "./env": "./src/env.js",
     "./network": "./src/network.js",
     "./org-map": "./src/org-map.js",
-    "./session-state": "./src/session-state.js"
+    "./session-state": "./src/session-state.js",
+    "./arg-check": "./src/arg-check.js",
+    "./path-cache": "./src/path-cache.js",
+    "./trace": "./src/trace.js",
+    "./permissions": "./src/permissions.js",
+    "./refresh-errors": "./src/refresh-errors.js",
+    "./sign-in": "./src/sign-in.js",
+    "./states-match": "./src/states-match.js",
+    "./exec-util": "./src/exec-util.js"
   },
   "scripts": {
     "test": "node --test src/*.test.js"

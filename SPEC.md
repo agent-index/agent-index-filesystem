@@ -53,14 +53,14 @@ Read file content at a path on the remote filesystem.
     "encoding": {
       "type": "string",
       "enum": ["base64"],
-      "description": "Optional (gdrive 2.11.3+). \"base64\" always returns the base64: form, even for content that would decode as text."
+      "description": "Optional (gdrive 2.11.3+, onedrive 2.9.0+). \"base64\" always returns the base64: form, even for content that would decode as text."
     }
   },
   "required": ["path"]
 }
 ```
 
-**Returns:** File content as a string (UTF-8 text files) or base64-encoded string with a `base64:` prefix (binary files). With `encoding: "base64"` (gdrive), always the `base64:` form. The onedrive executor doesn't read `encoding` and returns the default form.
+**Returns:** File content as UTF-8 text, or `base64:` followed by the base64 of the bytes for binary content (content containing NUL). With `encoding: "base64"`, always the `base64:` form, on both adapters (gdrive 2.11.3+, onedrive 2.9.0+). The output is printed as is (no JSON wrapper, no trailing newline): parse by the `base64:` prefix (projects' `append.mjs` does).
 
 **Read integrity.** A read never returns content the backend says is incomplete:
 - **Empty reads (gdrive 2.6.0+, onedrive).** If the body is empty but the file's metadata reports a size above 0, the read retries with backoff (500, 1000, 2000 ms). Still empty: `AIFS_READ_UNRELIABLE` with `declared_size` and `retries`. A file that really is empty (size 0) returns immediately.
@@ -122,7 +122,7 @@ Write content to a path on the remote filesystem. Creates parent directories/fol
     },
     "if_revision": {
       "type": "string",
-      "description": "Optional (v2.0+). Backend revision identifier from a prior aifs_read or aifs_stat. If supplied, the write is rejected with REVISION_CONFLICT when the file's current revision differs. Used for safe concurrent edits to shared state files (activity-log.jsonl, action-items.json). Callers that omit this parameter get the legacy unconditional-write behavior."
+      "description": "Optional (v2.0+). Backend revision identifier from a prior aifs_read or aifs_stat. If supplied, the write is rejected with REVISION_CONFLICT when the file's current revision differs, or when the file has since been deleted or trashed (reason file_missing). On Google Drive (gdrive 2.13.0+) the adapter also checks afterwards: if another write landed between its check and its upload, it puts that version back and reports REVISION_CONFLICT (stage after_write, restored true/false/\"uncertain\"); guard_check: \"unconfirmed\" on a successful write means the after-check couldn't read the version history in time. Used for safe concurrent edits to shared state files (activity-log.jsonl, action-items.json). Callers that omit this parameter get the legacy unconditional-write behavior."
     }
   },
   "required": ["path"],
@@ -134,7 +134,7 @@ Write content to a path on the remote filesystem. Creates parent directories/fol
 }
 ```
 
-**Content sources.** Exactly one of `content`, `content_file` or `content_stdin` must be supplied. `content_file` and `content_stdin` are resolved by the executor, which reads the payload and passes it to the adapter as ordinary content, so they add nothing to the `BackendAdapter` contract below: `write(path, content, options)` is unchanged. Both executors accept them: gdrive since 2.6.0, onedrive since 2.0.1 (onedrive's `adapter.json` doesn't yet declare `write_supports_content_file` / `write_supports_content_stdin`, but its executor resolves both). The gdrive executor (2.6.0+) does not enforce "exactly one": when more than one is supplied it uses the first present of `content`, `content_file`, `content_stdin` and ignores the rest without an error. A `content_file` that cannot be read fails the call with `BACKEND_ERROR`; the message carries the local file error.
+**Content sources.** Exactly one of `content`, `content_file` or `content_stdin` must be supplied. `content_file` and `content_stdin` are resolved by the executor, which reads the payload and passes it to the adapter as ordinary content, so they add nothing to the `BackendAdapter` contract below: `write(path, content, options)` is unchanged. Both executors accept them: gdrive since 2.6.0, onedrive since 2.0.1 (onedrive's `adapter.json` doesn't yet declare `write_supports_content_file` / `write_supports_content_stdin`, but its executor resolves both). The gdrive executor (2.6.0+) does not enforce "exactly one": when more than one is supplied it uses the first present of `content`, `content_file`, `content_stdin` and ignores the rest without an error (a warning on stderr names the ignored sources). A `content_file` that cannot be read fails the call with `BACKEND_ERROR`; the message carries the local file error. With `encoding: "base64"`, a `content_file` or `content_stdin` payload is the raw bytes themselves; the executor encodes them. Don't put base64 text in the file: it would be stored as that text (finding 145).
 
 **Returns:**
 ```json
@@ -143,12 +143,19 @@ Write content to a path on the remote filesystem. Creates parent directories/fol
 
 The `revision` field (v2.0+) is the new revision identifier post-write — pass it as `if_revision` on the next write in a read-modify-write cycle. May be `null` for backends without revision identifiers.
 
+Optional success fields (gdrive 2.13.0+, onedrive 2.9.0+; also on each `aifs_write_batch` success entry):
+- `guard_check: "unconfirmed"` — (gdrive, guarded write) the write landed, but the after-write check couldn't read Drive's revision history in time. Never reported as a conflict.
+- `duplicates: [ids]` — (gdrive) the folder already held more than one file with this name; the write went to the oldest, and these are the others.
+- `superseded_by: <revision>` — this write's upload was complete, but another write landed on top of it before the size and end-marker checks; `revision` is ours.
+
 **Errors:**
-- `ACCESS_DENIED` — Authenticated but lacks write permission
+- `ACCESS_DENIED` — Authenticated but lacks write permission. A refused create of the file or a parent folder (permission reasons only) is `ACCESS_DENIED` with `folder` and `action: "create"` and the message "You don't have permission to create files in {folder}." (gdrive 2.13.0+, onedrive 2.9.0+).
 - `NOT_AUTHENTICATED` — No valid credential
-- `REVISION_CONFLICT` — `if_revision` was supplied but does not match the file's current revision. Re-read, re-apply, retry. Cap at 5 retries before surfacing.
+- `REVISION_CONFLICT` — `if_revision` was supplied but does not match the file's current revision. Re-read, re-apply, retry. Cap at 5 retries before surfacing. From gdrive 2.13.0 / onedrive 2.9.0 it carries `stage` (`before_write` | `after_write` | `verify`) and, where they apply, `reason` (`file_missing`, `changed_again`, `other_incomplete`, `head_unreadable`, `changed_during_upload`, `torn_then_superseded`, `unverifiable`), `other_revision`, `other_revisions`, `overwritten_revisions`, `our_revision`, `restored_revision`, `restored` (true / false / `"uncertain"`), `our_write_current`, `restore_error`, `pin_error`, `other_modified`, `other_author`. **`our_write_current` decides what to do:** `true` — your change is already in the file, don't re-apply it; `null` — it may be, read the file first and re-apply only if your change is missing; `false` (or absent) — re-read, re-apply, retry (with `restored: "uncertain"`, read the pinned versions named in `overwritten_revisions` and merge rather than re-applying blindly). A generic "re-read and re-apply" on every `REVISION_CONFLICT` would apply a change twice in the `true` / `null` cases. `restored: false` tells the member the other version is in the file's version history (Google Drive: Manage versions).
+- `DUPLICATE_FILE` — (gdrive 2.13.0+) a create ended with two or more same-named files in the folder (another computer created the same file at the same moment). The write landed: `ours` is this write's id, `others` the other ids, plus `folder` and `name`. Read them (by `id:`) and merge them into one.
+- `AIFS_WRITE_VERIFY_FAILED` — the upload could not be verified as complete after one rewrite. From gdrive 2.13.0 / onedrive 2.9.0, also when the upload was incomplete and another write replaced it before it could be retried (`reason: "superseded_before_retry"`), or when that can't be told (`reason: "unverifiable"`), with `our_revision` and `current_revision`; the rewrite is never made over another write. Re-read before writing again.
 - `WRITE_CONFLICT` — Conditional write failed at a lower layer (e.g., ETag mismatch unrelated to `if_revision`). Retry with fresh read.
-- `BACKEND_ERROR` — Storage backend error
+- `BACKEND_ERROR` — Storage backend error. A 403 for rate-limit, quota or file-limit reasons is `BACKEND_ERROR` with `reason` (gdrive 2.13.0+, onedrive 2.9.0+; was `ACCESS_DENIED`).
 
 **Backend mapping for `if_revision`:** Drive uses `headRevisionId`; OneDrive uses ETag; S3 uses ETag with `If-Match` on `PutObject` (supported since August 2024). Adapters whose backend has no native conditional-write mechanism must implement application-layer locking or document that they don't support `if_revision`.
 
@@ -394,11 +401,21 @@ Possible `reason` values when not authenticated:
 | `refresh_failed` | The refresh failed for a reason the adapter can't classify | Yes |
 | `network_error` | The token endpoint couldn't be reached (DNS, connection refused or reset, timeout) | No: a connection problem |
 | `tls_or_proxy_error` | A TLS/certificate or proxy failure (including HTTP 407) on the way to the token endpoint | No: a network-configuration problem |
-| `credential_write_failed` | The refresh succeeded but the new credential couldn't be written to the credential store | No: a local storage problem |
+| `credential_write_failed` | The refresh succeeded but the new credential couldn't be written to the credential store (or the credential lock couldn't be taken in a read-only credential folder) | No: a local storage problem |
+| `credential_lock_busy` | Another agent-index process on this computer is renewing the sign-in (the credential lock stayed busy for the whole wait) | No: retry in a moment |
 
-The last three are not credential problems, and signing in again doesn't fix them: report `detail` and stop, rather than starting `aifs_authenticate`. `detail` (string) carries the underlying error message whenever a refresh was attempted. The adapter reports only `expired` for a genuine `invalid_grant` / revocation; a transport failure must never be reported as `expired`.
+`network_error`, `tls_or_proxy_error`, `credential_write_failed` and `credential_lock_busy` are not credential problems, and signing in again doesn't fix them: report `detail` and carry on, rather than starting `aifs_authenticate`. `detail` (string) carries the underlying error message whenever a refresh was attempted. The adapter reports only `expired` for a genuine `invalid_grant` / revocation; a transport failure must never be reported as `expired`. A server error (HTTP 5xx) or throttling (429) from the sign-in server is `network_error` (shared library 2.4.0).
 
-The classified values (`refresh_failed`, `network_error`, `tls_or_proxy_error`, `credential_write_failed`) and `detail` are reported by gdrive 2.11.5+. Adapters that don't classify refresh failures (onedrive 2.7.1) report `no_credential` or `expired`. `revoked` and `invalid` are accepted legacy values with the meaning of `expired`.
+The classified values (`refresh_failed`, `network_error`, `tls_or_proxy_error`, `credential_write_failed`) and `detail` are reported by gdrive 2.11.5+ and onedrive 2.9.0+; `credential_lock_busy` by gdrive 2.13.0+ and onedrive 2.9.0+. From gdrive 2.13.0 / onedrive 2.9.0 every not-signed-in answer also carries a top-level `needs_auth` (`true` only for `no_credential`, `expired` and `refresh_failed`). Adapters that don't classify refresh failures (onedrive 2.8.0 and earlier) report `no_credential` or `expired`. `revoked` and `invalid` are accepted legacy values with the meaning of `expired`.
+
+**Bootstrap fields (executor; shared library 2.3.0+, extended in 2.4.0).** The executor adds the bootstrap state, computed from local files only: `bootstrap` (`ready` | `needs_auth` | `needs_setup`), `member_hash`, and, when not plainly ready, `bootstrap_reason` (and `identity_match: false` with `signed_in_hash`, or `local_member_hashes`, when the signed-in account's hash isn't a local workspace). From 2.4.0, a sign-in that is busy or unreachable (`needs_auth: false`, or one of the four reasons above with no `needs_auth`) is not a rejected one: with a saved identity (`{credential_store}/identity.json`) the workspace resolves as for a signed-in member (`ready`, or `needs_setup` / `no_member_workspace` when there is no workspace), and the answer adds `auth_reason` (the adapter's reason) and `saved_identity` (the saved email). With no saved identity it is `needs_auth` / `identity_unknown` with `auth_reason`. `expired`, `refresh_failed` and `no_credential` stay `needs_auth` / `not_signed_in`. `saved_identity` appears only when `authenticated` is false.
+
+```json
+{ "authenticated": false, "backend": "gdrive", "reason": "credential_lock_busy", "needs_auth": false,
+  "detail": "Timed out waiting for the credential-store lock (...)...",
+  "bootstrap": "ready", "member_hash": "3f1c...", "auth_reason": "credential_lock_busy",
+  "saved_identity": "member.three@agent-index.ai" }
+```
 
 ---
 
@@ -406,7 +423,15 @@ The classified values (`refresh_failed`, `network_error`, `tls_or_proxy_error`, 
 
 Initiate or complete the authentication flow. Backend-specific.
 
-For OAuth-based backends (Google Drive, OneDrive), the `start` action attempts to launch a temporary HTTP callback server on `127.0.0.1:3939` to automatically capture the authorization code from the OAuth redirect. If the port is available, the callback is handled transparently and the user sees a "success" page in their browser. If the port is unavailable, the adapter falls back to manual code entry.
+For OAuth-based backends (Google Drive, OneDrive), sign-in runs through the shared library's sign-in flow (shared library 2.4.0; gdrive 2.13.0+, onedrive 2.9.0+): PKCE and a `state` value on both backends, a pending sign-in record in the credential folder, and either the **paste flow** or the **no-paste flow**:
+- **Paste flow** (in a sandbox such as Cowork, where the member's browser can't reach the executor's loopback; or whenever the listener can't be used): the member opens the link, signs in, and pastes back the **whole address** from the browser's address bar (it starts with `http://localhost:3939/` and carries `code` and `state`).
+- **No-paste flow** (on the member's own computer): `start` also starts a small sign-in listener on `127.0.0.1:3939` (§ "Additional Adapter Requirements"), which receives the browser's redirect and saves the sign-in; nothing needs pasting.
+
+**Rules.**
+1. A second `start` within 10 minutes returns the same sign-in (`reused: true`: same link, `state` and verifier), restarting its listener if it has stopped; `force: true` starts a fresh one (the old listener stops and the old link is then refused).
+2. `complete` accepts only a redirect address (or its query string) carrying `code` and `state`. A bare code, or an address without `state`, is refused (`whole_url_required`) and nothing is exchanged.
+3. A pasted address whose `state` doesn't match the sign-in in progress (an earlier attempt, another computer) is refused (`state_mismatch`) and the waiting sign-in is kept: its link is returned again. With nothing waiting, `pending_kept: false`: call `start` without `force`.
+4. One port (3939) for every install on a computer: if something else holds it, the sign-in uses the paste flow (`port_busy: true`).
 
 **Input Schema:**
 ```json
@@ -416,12 +441,16 @@ For OAuth-based backends (Google Drive, OneDrive), the `start` action attempts t
     "action": {
       "type": "string",
       "enum": ["start", "complete"],
-      "description": "'start' initiates the auth flow and returns instructions. 'complete' finishes it (e.g., with an auth code).",
+      "description": "'start' initiates the sign-in and returns the link. 'complete' finishes it. Inferred as 'complete' when auth_code is given without action.",
       "default": "start"
     },
     "auth_code": {
       "type": "string",
-      "description": "Authorization code from OAuth callback (used with action='complete'). Optional if the callback server captured the code automatically."
+      "description": "With action='complete': the whole address from the browser's address bar after signing in (it carries code and state), or its query string. A bare code is refused. Omit it on the no-paste flow: complete then waits up to 20 s for the listener."
+    },
+    "force": {
+      "type": "boolean",
+      "description": "With action='start': start a fresh sign-in instead of returning the one already waiting (for example to use a different account)."
     }
   },
   "required": []
@@ -429,42 +458,50 @@ For OAuth-based backends (Google Drive, OneDrive), the `start` action attempts t
 ```
 
 **Returns (action=start):**
-
-If the callback server started successfully:
 ```json
 {
   "status": "awaiting_callback",
-  "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=...",
-  "message": "Open this URL in your browser and sign in. After granting access, you'll see a success page and can return here."
+  "flow": "loopback",
+  "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?...&state=...&code_challenge=...",
+  "reused": false,
+  "message": "Show member_message. When the member says they've signed in, call action:\"complete\" with no auth_code ...",
+  "member_message": "Open this link and sign in: https://... I'll pick up the sign-in as soon as you finish; there's no need to paste anything back."
 }
 ```
 
-If the callback server could not start (port unavailable):
-```json
-{
-  "status": "awaiting_code",
-  "auth_url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=...",
-  "message": "Open this URL in your browser, sign in, and paste the authorization code here."
-}
-```
-
-The `status` field tells the caller how to handle `action=complete`: if `awaiting_callback`, the code was captured automatically and `auth_code` can be omitted. If `awaiting_code`, the user must paste the code manually.
+| Field | Values |
+|---|---|
+| `status` | `awaiting_callback` (no-paste flow, a listener is waiting) · `awaiting_code` (paste flow) · `authenticated` (complete) |
+| `flow` | `loopback` \| `paste` |
+| `reused` | `true` when the sign-in already waiting was returned (rule 1) |
+| `port_busy` | `true` when port 3939 was held by something else (paste flow) |
+| `member_message` | The final member wording, with the link filled in; show it as written |
+| `message` | Agent-facing instruction |
 
 **Returns (action=complete):**
 ```json
 {
   "status": "authenticated",
   "user_identity": "bill@agent-index.ai",
-  "message": "Successfully authenticated to Google Drive."
+  "message": "Signed in to Google Drive as bill@agent-index.ai. Show member_message.",
+  "member_message": "You're signed in to Google Drive as bill@agent-index.ai."
 }
 ```
+On the no-paste flow, `complete` with no `auth_code` that receives nothing within 20 s returns `{ "status": "awaiting_callback", "flow": "loopback", "auth_url": "...", "waited": true, "member_message": "I haven't received your sign-in yet. ..." }`.
 
 **Errors:**
-- `AUTH_FAILED` — The auth flow failed. Check error details:
-  - `retryable: true` — The authorization code expired or was already used (`invalid_grant`). Generate a fresh code by calling `start` again.
-  - `retryable: false` — A configuration error like `redirect_uri_mismatch`. Requires manual fix before retrying.
-  - No `retryable` field — Generic auth failure. Details in the message.
+- `AUTH_FAILED` — The sign-in failed or was refused. Fields: `reason`, `pending_kept` (whether the sign-in in progress is still waiting; when `true`, `auth_url` is its link: don't call `start`), `retryable`, `member_message`. `reason`:
+  - `whole_url_required` — only a code was pasted; ask for the whole address (`retryable: true`). Nothing exchanged, record untouched.
+  - `state_mismatch` — the address is from another sign-in attempt (rule 3).
+  - `code_missing` — `complete` with nothing pasted on a paste-flow sign-in.
+  - `no_pending_sign_in` — `complete` with no sign-in in progress here (it may have expired after 10 minutes): call `start` without `force`.
+  - `provider_error` — Google or Microsoft returned an error (cancelled, access denied); the same link still works.
+  - `pending_not_saved` — the sign-in in progress couldn't be saved in the credential folder (read-only or full); nothing was started.
+  - No `reason`, `retryable: true` — the authorization code expired or was already used (`invalid_grant`). The sign-in stays waiting: open the same link again.
+  - No `reason`, `retryable: false` — a configuration error like `redirect_uri_mismatch`. Requires a manual fix before retrying.
 - `BACKEND_ERROR` — Could not reach the auth provider
+
+Adapters before gdrive 2.13.0 / onedrive 2.9.0 accepted a bare code and ran an in-process callback server; their responses have no `flow`, `member_message` or refusal `reason`.
 
 ---
 
@@ -578,35 +615,70 @@ List current permissions at a path. Returns explicit grants on the resource and,
 }
 ```
 
-**Returns:**
+**Returns (listing version 2; gdrive 2.13.0+, onedrive 2.9.0+).** One shape with a `visible` flag. Visible:
 ```json
 {
+  "listing_version": 2,
+  "visible": true,
+  "path": "/shared/projects/mlr-ready",
+  "item_id": "1KYS...",
+  "drive_id": "0AP3...",
+  "parent": { "id": "1PRJ...", "drive_id": "0AP3..." },
+  "caller_can_edit": true,
   "permissions": [
-    {
-      "subject": "bill@agent-index.ai",
-      "role": "writer",
-      "permission_id": "anyqAJyJK1wjz5tYDGYdkM3JL5jJSSCExm0OwSBpcg8",
-      "inherited_from": null,
-      "granted_date": "2026-04-29T20:00:00Z"
-    },
-    {
-      "subject": "agent-index-all@brainly.com",
-      "role": "reader",
-      "permission_id": "byrAB...",
-      "inherited_from": "/",
-      "granted_date": "2026-04-15T10:00:00Z"
-    }
+    { "subject": "agent-index-all@acme.com", "subject_type": "group", "role": "reader",
+      "backend_role": "reader", "backend_role_name": "Viewer", "permission_id": "0812...",
+      "inherited": true, "inherited_from": "/shared", "inherited_from_id": "1SHR...",
+      "inherited_via": "folder", "granted_date": null },
+    { "subject": "jeff@acme.com", "subject_type": "user", "role": "writer",
+      "backend_role": "fileOrganizer", "backend_role_name": "Content manager", "permission_id": "0412...",
+      "inherited": true, "inherited_from": "/", "inherited_from_id": "0AP3...",
+      "inherited_via": "shared_drive", "granted_date": null },
+    { "subject": "sam@acme.com", "subject_type": "user", "role": "writer",
+      "backend_role": "writer", "backend_role_name": "Contributor", "permission_id": "0377...",
+      "inherited": false, "inherited_from": null, "inherited_from_id": null,
+      "inherited_via": null, "granted_date": null }
   ]
 }
 ```
+Hidden (the caller can't see the item's sharing):
+```json
+{
+  "listing_version": 2,
+  "visible": false,
+  "reason": "not_editor",
+  "message": "I can't see who has access to /shared/projects/mlr-ready; only people who can edit it can see its sharing. That doesn't mean nobody has access.",
+  "path": "/shared/projects/mlr-ready",
+  "item_id": "1KYS...",
+  "drive_id": "0AP3...",
+  "parent": { "id": "1PRJ...", "drive_id": "0AP3..." },
+  "caller_can_edit": false,
+  "permissions": [],
+  "partial_permissions": []
+}
+```
 
-The `inherited_from` field is `null` for explicit grants on this path; for inherited grants it carries the path of the ancestor that owns the grant.
+Kept with the same meaning: `permissions[]`, `subject`, `role` (`owner` | `writer` | `commenter` | `reader`), `permission_id`, `inherited_from` (`null` for a direct grant; a path or `gdrive-id:` / `onedrive-id:` / `id:` reference for an inherited one), `granted_date`. New: the top-level fields above (`parent` is the containing folder's `{ id, drive_id }`, `null` for a drive root or when not returned; `caller_can_edit` is `null` on OneDrive); per entry `subject_type` (`user`, `group`, `domain`, `anyone`, and on OneDrive `site_group`, `link`, `unknown`), `backend_role` and `backend_role_name` (the backend's own role and its display name, e.g. a Shared Drive "Content manager" vs "Contributor"), `inherited` (`true` / `false` / `null` = the backend didn't say), `inherited_from_id` (the raw id of the item the grant is inherited from), `inherited_via` (`shared_drive` | `folder` | `null`); OneDrive adds `inherited_from_drive_id`. Changed values on gdrive: a domain subject is `domain:{domain}` (was `"domain"`); a grant inherited from the Shared Drive root is `inherited_from: "/"`.
+
+**Double listing (gdrive 2.11.2+, intended).** A principal with access from two sources (an inherited reader grant and a direct writer grant) appears once per source. A caller that wants a subject's best access takes the highest `role` across its entries.
+
+**When `visible` is false** the item's sharing is **unknown**: never read it as "no grants" or "removed", and never read `partial_permissions` (what the backend did show) as the full list. `message` is the sentence to show. `reason`:
+
+| `reason` | gdrive | onedrive |
+|---|---|---|
+| `not_editor` | the caller can't edit the item (`capabilities.canEdit`, or `canAddChildren` on a folder) | the listing came back empty |
+| `backend_refused` | `permissions.list` returned 403 (permission reasons) | `/permissions` returned 403 (permission reasons) |
+| `incomplete_listing` | the caller can edit but no entry for a user or group has role owner or writer | entries came back but none for a user, group or site group has owner, write or full control |
+
+Every item has an owner or editor (a user, group or site group; sharing links, `anyone` and `domain` entries don't count), and editors can see the sharing, so a listing without one was filtered. The decision is made on the unfiltered entries, before `include_inherited: false` is applied. On OneDrive `backend_refused` usually means the caller lacks Full Control rather than edit access, so there the sentence is approximate. A 403 for rate-limit or quota reasons is `BACKEND_ERROR` with `reason`, never `visible: false`.
+
+**Telling the shapes apart.** New: `typeof result.visible === "boolean"` (`listing_version` 2). Old (gdrive 2.12.0 and earlier, onedrive 2.8.0 and earlier): `{ "permissions": [...] }` with no `visible`, where an empty list can't be told from "can't see" and must be read as "not confirmed". Adapters build both shapes with the shared library's `permissions.js` (`listingVisible`, `listingHidden`, `hasOwnerOrEditor`, `isListingV2`).
 
 **Errors:**
-- `ACCESS_DENIED` — Lacks permission to inspect ACLs on this resource
 - `NOT_AUTHENTICATED` — No valid credential
 - `PATH_NOT_FOUND` — The resource at `path` does not exist
-- `BACKEND_ERROR` — Storage backend error
+- `BACKEND_ERROR` — Storage backend error (including a 403 for rate-limit or quota reasons, with `reason`)
+- `ACCESS_DENIED` — only from gdrive 2.12.0 / onedrive 2.8.0 and earlier, for a listing the backend refused; from gdrive 2.13.0 / onedrive 2.9.0 that is `visible: false` with `reason: "backend_refused"`
 
 ---
 
@@ -893,7 +965,7 @@ For `AUTH_FAILED` errors, the response may include a `retryable` boolean:
   "refresh_detail": "getaddrinfo ENOTFOUND oauth2.googleapis.com"
 }
 ```
-With `needs_auth: false`, don't start `aifs_authenticate`: report the problem and stop the remote part of the task. In this case `reason` is free text; branch on `refresh_reason`.
+With `needs_auth: false`, don't start `aifs_authenticate`: report the problem and stop the remote part of the task. On gdrive 2.12.0 and earlier `reason` is free text here; from gdrive 2.13.0 / onedrive 2.9.0 it is the classified reason (the same value as `refresh_reason`). Branch on `refresh_reason`. A data operation that meets a busy credential lock returns `BACKEND_ERROR` with `reason: "credential_lock_busy"` and `needs_auth: false` (retry once after a few seconds; never sign in on it).
 
 `EXTERNAL_SHARE_BLOCKED` errors (onedrive 2.7.1+, `aifs_share`) carry the backend's own explanation:
 ```json
@@ -909,6 +981,35 @@ With `needs_auth: false`, don't start `aifs_authenticate`: report the problem an
 }
 ```
 `reason` is Graph's message (or `null`), `graph_status` the HTTP status and `graph_code` Graph's error code(s), `/`-joined. `policy_inferred: true` means Graph refused with only a generic error (`sharingFailed`, "There was a problem sharing") and no policy wording, so the external-sharing policy is the likely cause, not a certain one: word it as "usually the tenant's external-sharing setting". Other OneDrive permission errors (`ACCESS_DENIED`, `INVALID_SUBJECT`, `BACKEND_ERROR`) include Graph's status, code and message in `message` (onedrive 2.7.1+).
+
+`INVALID_ARGS` for an argument a tool doesn't take (gdrive 2.13.0+, onedrive 2.9.0+; § "Argument checking") names it, the suggestion and the accepted arguments:
+```json
+{
+  "error": "INVALID_ARGS",
+  "message": "aifs_list doesn't take `recurse` (did you mean `recursive`?). It takes: path, recursive.",
+  "tool": "aifs_list",
+  "unknown": ["recurse"],
+  "accepted": ["path", "recursive"],
+  "suggestions": { "recurse": "recursive" }
+}
+```
+An `aifs_write_batch` entry adds `index`. Arguments that aren't a JSON object give `tool` and `got`.
+
+`DUPLICATE_FILE` (gdrive 2.13.0+) carries `path`, `folder`, `name`, `ours` (this write's id) and `others`; the write landed.
+
+`REVISION_CONFLICT` (gdrive 2.13.0+, onedrive 2.9.0+) adds `stage`, `reason`, `our_write_current`, `restored` and the revision fields listed under § "aifs_write"; `our_write_current: true` means the change is already in the file and must not be re-applied.
+
+A 403 for rate-limit, quota or file-limit reasons is `BACKEND_ERROR` with `reason` (the backend's reason, e.g. `storageQuotaExceeded`); only a permission 403 is `ACCESS_DENIED`. The backend's reason is read with the shared library's `errorReason(err)` (Drive's `errors[0].reason`, Graph's `error.code`). An error the adapter didn't wrap goes through the shared library's `responseForUnknownError`: a permission 403 is `ACCESS_DENIED`, another 403 `BACKEND_ERROR` with `reason`, a 401 `NOT_AUTHENTICATED` (`reason: "expired"`, `needs_auth: true`), anything else `BACKEND_ERROR` (shared library 2.4.0).
+
+## Argument checking
+
+Shared library 2.4.0 (`checkArgs`, `src/arg-check.js`); gdrive 2.13.0+, onedrive 2.9.0+ (O25, CI-036). Each executor checks a call's arguments against its own table (`src/tool-args.mjs`) **before** configuration, sign-in or any network call, so a misspelt call costs nothing and fails the same way signed in or out.
+
+- **Refused** (`INVALID_ARGS`, exit 1, nothing sent to the backend): a top-level argument the tool doesn't take; a key in an `aifs_write_batch` entry other than `path`, `content`, `content_file`, `encoding`; arguments that aren't a JSON object. The message names the argument, a suggestion when there is a likely one (a known confusion such as `query` → `name_contains`, a case difference, a prefix, or a name within a small edit distance; never a name the tool doesn't take) and the arguments the tool takes.
+- **Accepted:** every argument a tool defines, including those the contract defines but an adapter doesn't act on (`aifs_share.inherit` on OneDrive); `aifs_resolve_identity`'s aliases on OneDrive.
+- **Warned, for one release:** arguments an older core or collection version an org may still run is known to send are listed in the adapter's `WARN_ONLY_ARGS`; they keep the stderr warning "ignored unknown argument … From {next adapter version} this argument is refused" and the call runs. The list shipped empty with gdrive 2.13.0 / onedrive 2.9.0 (the survey of released versions found none).
+- **Unchanged:** missing required arguments, unknown tools (`UNKNOWN_TOOL`), argument values, and the stderr warning when `aifs_write` gets more than one content source. There is no switch to turn the check off.
+- **A fault in the checker never fails the call:** `checkArgs` returns `{ error: null, warnings: [], skipped: "<message>" }` and the executor writes `aifs-exec: warning: argument check skipped (<message>)` to stderr.
 
 ## Token Management
 
@@ -981,7 +1082,9 @@ Entries without an id are absent. Each folder is checked to be in the org's driv
 
 **Unchanged:** `id:` addresses pass through untouched. A top-level name that isn't in the map (for example `/CLAUDE.md`) resolves as before, through the adapter's in-drive lookup. `aifs_delete` on a mapped prefix itself fails with `PROTECTED_ORG_PATH`.
 
-**Session state (same release).** `aifs_auth_status` adds `bootstrap` (`ready` | `needs_auth` | `needs_setup`), `member_hash` and, when not ready, `bootstrap_reason`, computed from local files; the signed-in email is saved to `{credential_store}/identity.json`. `aifs_authenticate` with `action: "start"` returns the sign-in already in progress (`reused: true`) when one under 10 minutes old exists (`{credential_store}/pending-auth.json`); `force: true` starts over.
+**Saved path lookups.** The executor also keeps the path lookups it made in `{credential_store}/path-cache.json` (`schema` 2, the drive scope, the time of its first save, the entries; shared library 2.4.0 `path-cache.js`, used by both adapters from gdrive 2.13.0 / onedrive 2.9.0). It is written only when a call changed it, and it expires 30 minutes after its **first** save, however often it is updated, after which the next call starts with an empty cache. A file of another schema or drive scope (including onedrive 2.8.0's, which had none) is discarded once.
+
+**Session state (same release).** `aifs_auth_status` adds `bootstrap` (`ready` | `needs_auth` | `needs_setup`), `member_hash` and, when not ready, `bootstrap_reason`, computed from local files; the signed-in email is saved to `{credential_store}/identity.json`. `aifs_authenticate` with `action: "start"` returns the sign-in already in progress (`reused: true`) when one under 10 minutes old exists (`{credential_store}/pending-auth.json`); `force: true` starts over. (Shared library 2.4.0 extends both: § "aifs_auth_status" and § "aifs_authenticate".)
 
 ## Backend Adapter Contract
 
@@ -997,8 +1100,18 @@ interface BackendAdapter {
 
   // Auth
   getAuthStatus(): Promise<AuthStatus>;
+  // Deprecated (shared library 2.4.0): they throw. Sign-in goes through the
+  // library's startSignIn / completeSignIn, which call the hooks below.
   startAuth(): Promise<AuthStartResult>;
   completeAuth(authCode: string): Promise<AuthCompleteResult>;
+
+  // Sign-in hooks (shared library 2.4.0; OAuth-based adapters)
+  readonly signInProvider: { backend: string; service: string; account: string };  // e.g. gdrive, "Google Drive", "Google"
+  createSignIn(opts: { fresh: boolean; state: string }): Promise<{ auth_url: string; state: string; code_verifier?: string }>;
+  signInSecrets(record: PendingSignIn): Promise<{ state: string; code_verifier: string } | null>;
+  exchangeCode(opts: { code: string; code_verifier: string }): Promise<{ user_identity: string }>;  // called with the credential lock held; must not take it
+  clearSignInSecrets(): Promise<void>;
+  withCredentialLock<T>(fn: () => Promise<T>): Promise<T>;
 
   // File operations (v2.0: write returns revision; stat includes revision)
   read(path: string): Promise<{ content: string; revision: string | null }>;
@@ -1067,6 +1180,26 @@ interface PermissionList {
     inheritedFrom: string | null;
     grantedDate: string | null;
   }>;
+  // Listing version 2 (shared library 2.4.0): the result also carries listing_version,
+  // visible, reason / message (when hidden), path, item_id, drive_id, parent,
+  // caller_can_edit, partial_permissions (when hidden), and per entry subject_type,
+  // backend_role, backend_role_name, inherited, inherited_from_id, inherited_via
+  // (§ "aifs_get_permissions"). Build it with permissions.js listingVisible / listingHidden.
+}
+
+interface PendingSignIn {   // {credential_store}/pending-auth.json, schema 2 (shared library 2.4.0)
+  schema: 2;
+  backend: string;
+  status: 'pending' | 'completed' | 'failed';
+  created: number;          // ms; the sign-in (and its listener) lives 10 minutes from here
+  link: string;             // the sign-in link (responses call it auth_url)
+  state: string;            // 32 random bytes, base64url
+  code_verifier?: string;   // gdrive only; OneDrive keeps its verifier in its own files
+  flow: 'loopback' | 'paste';
+  listener: { pid: number | null; stop_token: string; started: number; port: number } | null;
+  install_key: string;      // 16 hex of sha256(resolved credential_store path)
+  user_identity: string | null;
+  error: string | null;
 }
 
 interface TransferResult {
@@ -1077,7 +1210,10 @@ interface WriteBatchResult {
   total: number;
   succeeded: number;
   failed: number;
-  results: Array<{ path: string; success: boolean; revision?: string | null; error?: { code: string; message: string } }>;
+  // From gdrive 2.13.0 / onedrive 2.9.0 a success entry may carry guard_check, duplicates and
+  // superseded_by, and a failure entry's error carries the error's details (e.g. ours / others,
+  // folder / action, restored / our_write_current).
+  results: Array<{ path: string; success: boolean; revision?: string | null; error?: { code: string; message: string; [detail: string]: unknown } }>;
 }
 
 interface StatBatchResult {
@@ -1116,13 +1252,19 @@ Adapters that ship a partial v2.0 implementation (e.g., not yet implementing `sh
 
 ### Additional Adapter Requirements
 
-**OAuth callback server (OAuth-based adapters):** `startAuth()` should attempt to start a temporary HTTP server on `127.0.0.1:3939` to capture the OAuth redirect callback automatically. If the port is unavailable, fall back to returning `status: "awaiting_code"` with instructions for manual code entry. The callback server should auto-shutdown after 5 minutes or after capturing a code (whichever comes first).
+**Sign-in listener (OAuth-based adapters; shared library 2.4.0, replacing the in-process 5-minute callback server).** Outside a sandbox (`isSandboxedEnv()`: `AIFS_SANDBOXED`, `COWORK` / `COWORK_SESSION`, `CI`, a `/sessions/` working directory), `startSignIn` starts a detached listener: the adapter's own executor run with `--aifs-auth-listener` (each executor passes its own file as `listenerEntry`; the library's MCP entry passes none and always uses the paste flow). The executor enters listener mode before any argument check or org-map work, after initialising the environment (proxy dispatcher), loading the config and initialising the adapter. No secret is passed on the command line or in the environment: the listener reads the pending record from the credential folder.
+- It binds `127.0.0.1:3939` and treats any path carrying `code`, `state` or `error` as a sign-in reply (both registered apps redirect to `localhost:3939`: gdrive `/callback`, onedrive `/`). A reply whose `state` doesn't match is answered with a "Different sign-in" page and used for nothing; a matching `error` marks the record `failed` and the listener keeps waiting; a matching `code` is exchanged under the credential lock (the record is marked `completed` inside the lock, so a paste of the same reply never exchanges the code twice).
+- `GET /aifs-listener-status` returns `{ "listener": "aifs-signin", "install_key", "state_digest", "pid", "expires" }` (no secret); `POST /aifs-listener-stop` with header `X-Aifs-Stop: {stop_token from the record}` stops it (204; a wrong token is 403). Anything else without reply parameters is 404.
+- It lives exactly as long as the record it serves (10 minutes from the sign-in's start, also when restarted) and exits when the record is completed, cleared or replaced.
+- **One port per computer.** A start probes the port: free → start a listener; our own listener for this sign-in → reuse it; held by anything else (another install's listener, an older adapter's in-process server, another program) → paste flow with `port_busy: true`. A listener is stopped only through its stop request, or killed only when its own status reports the pid the record holds.
+- **Whole address only.** `complete` accepts only an address (or query string) with `code` and `state`; see § "aifs_authenticate".
+- Diagnostics go to `{project_dir}/.agent-index/auth-listener.log`, outside the credential folder, and never contain a code, verifier, state or token.
 
 **Token refresh persistence (OAuth-based adapters):** `initialize()` must set up a listener for token refresh events and persist refreshed tokens to the credential file. See the Token Management section above.
 
 **401 auto-retry:** All backend API calls must be wrapped with retry logic that catches 401 (unauthorized) errors, attempts a token refresh, and retries the operation once. This is transparent to the caller.
 
-**Specific error detection in `completeAuth()`:** When the token exchange fails, detect specific error types and throw `AuthFailedError` with appropriate details:
+**Specific error detection in `exchangeCode()` (was `completeAuth()`):** When the token exchange fails, detect specific error types and throw `AuthFailedError` with appropriate details:
 - `invalid_grant` (expired or already-used auth code) → `{ retryable: true }`
 - `redirect_uri_mismatch` (configuration error) → `{ retryable: false }`
 - Other errors → generic `AuthFailedError` with the backend's error message
@@ -1213,7 +1355,7 @@ Commit `dist/` and `adapter.json` together. `npm test` runs `node --test` on the
 
 ## Contract changelog
 
-Changes to this specification that don't change the contract version. None of them requires an adapter to change.
+Changes to this specification that don't change the contract version. None of them requires an adapter to change, except where an entry says the adapter-facing `BackendAdapter` interface changed (2026-12, part A).
 
 - **2026-10-15:** `aifs_write`'s input schema changed from `"required": ["path", "content"]` to `path` plus exactly one of `content`, `content_file` or `content_stdin` (`oneOf`). This is a schema change, though it describes behaviour every gdrive executor since 2.6.0 already had: the executor resolves the extra sources before calling `write`, so the `BackendAdapter` contract is unchanged. (First published in agent-index-filesystem#1, 2026-09-30.)
 - **2026-10-15:** documented `aifs_write_batch` and `aifs_stat_batch` (gdrive 2.9.0+) as optional operations, with their `BackendAdapter` methods `writeBatch` / `statBatch`.
@@ -1222,3 +1364,5 @@ Changes to this specification that don't change the contract version. None of th
 - **2026-10-20 (CI-014):** documented behaviour the adapters already have. Path Conventions gains § "ID anchors" (`id:{id}`, `id:{id}/rel`, `id:{drive_id}:{id}`, which gdrive doesn't accept) and onedrive 2.7.1's bare-id retry on the site drive (finding 63). `aifs_read` gains the `encoding` input (gdrive 2.11.3), § "Read integrity" (gdrive 2.11.6's size and md5 check, bug 733b) and the `AIFS_READ_UNRELIABLE` error. `aifs_stat` documents `id`, `drive_id` and `web_url` (and onedrive's `is_dir`). `aifs_delete` documents gdrive's Shared Drive trash fallback. New sections for the onedrive-only `aifs_resolve_identity` and `aifs_resolve_site`. No adapter changes.
 - **2026-10-21 (CI-012):** new § "Adapter Packaging" (repository layout, the full manifest field list, the exec bundle, the shell wrapper, the build and the integrity rule), replacing `agent-index-meta-docs/filesystem-adapter-spec.md`; distribution is left to core `admin-distribution.md`. § "aifs_write" notes the onedrive executor has accepted `content_file` / `content_stdin` since 2.0.1. No adapter changes.
 - **2026-10-28 (shared library 2.3.0, adapters gdrive 2.12.0 / onedrive 2.8.0, CI-025):** new § "Org Path Resolution": plain paths for org locations on every backend, resolved by the executor from org-config; `aifs_auth_status` `bootstrap` / `member_hash`; `aifs_authenticate` start reuse and `force`; `aifs_delete` `PROTECTED_ORG_PATH`; OneDrive reads check the body size (`AIFS_READ_UNRELIABLE`, `reason: size_mismatch`). The executor does this, so the `BackendAdapter` contract is unchanged except for the optional `seedOrgPrefixes(prefixes)` method.
+- **2026-12 (shared library 2.4.0, gdrive 2.13.0, onedrive 2.9.0, part A: signing in; core 4.3.0):** `aifs_auth_status` adds `auth_reason` and `saved_identity`, the `reason` `credential_lock_busy`, and `needs_auth` on every not-signed-in answer; `bootstrap` is `ready` (or `needs_setup` with no workspace) for a busy or unreachable sign-in with a saved identity, and `needs_auth` / `identity_unknown` with `auth_reason` without one (the rule lives in the shared library's `bootstrapState` / `authStatusResponse`). A 5xx or 429 from the sign-in server is `network_error`. `aifs_authenticate complete` accepts only a redirect address (or its query string) carrying `code` and `state`; start and complete responses add `flow`, `port_busy` and `member_message`, and refusals are `AUTH_FAILED` with `reason` (`whole_url_required`, `state_mismatch`, `no_pending_sign_in`, `code_missing`, `provider_error`, `pending_not_saved`), `pending_kept`, `auth_url` when kept, `retryable` and `member_message`. The pending sign-in record is schema 2 (stores the link as `link`, so an older adapter ignores it after a rollback). The in-process 5-minute callback server is replaced by the detached sign-in listener (§ "Additional Adapter Requirements"): port-3939 rules, whole-address rule, `.agent-index/auth-listener.log`. The tool contract version (`contract_version: "2.0.0"`) is unchanged: no tool or argument is added or removed. The **adapter-facing** `BackendAdapter` interface does change: `startAuth()` / `completeAuth()` are deprecated (they throw; the library's MCP entry no longer calls them) and the sign-in hooks `signInProvider`, `createSignIn`, `signInSecrets`, `exchangeCode`, `clearSignInSecrets` and `withCredentialLock` are added; sign-in goes through the library's `startSignIn` / `completeSignIn` (`src/sign-in.js`).
+- **2026-12 (shared library 2.4.0, gdrive 2.13.0, onedrive 2.9.0, part E: write safety and the executor):** `aifs_read` with `encoding: "base64"` returns the `base64:` form on both adapters (onedrive 2.9.0+). `aifs_write`: a guarded write to a deleted or trashed file is `REVISION_CONFLICT` (`reason: "file_missing"`); gdrive checks a guarded write after the upload too and restores another writer's version on a conflict (`stage: "after_write"`, `restored`, `our_write_current`, the revision fields), or reports `guard_check: "unconfirmed"` on success; new success fields `duplicates`, `superseded_by`; new error `DUPLICATE_FILE`; a refused create is `ACCESS_DENIED` with `folder` and `action: "create"`; `AIFS_WRITE_VERIFY_FAILED` gains `reason: "superseded_before_retry"` / `"unverifiable"`; the `content_file` + `encoding: "base64"` rule (finding 145) is stated. `aifs_get_permissions` returns listing version 2 (`listing_version`, `visible`, `parent`, `caller_can_edit`, per-entry `subject_type`, `backend_role`, `backend_role_name`, `inherited`, `inherited_from_id`, `inherited_via`), and a refused listing is `visible: false` instead of `ACCESS_DENIED`. A 403 for rate-limit, quota or file-limit reasons is `BACKEND_ERROR` with `reason` (shared `classify403`). New § "Argument checking": an argument a tool doesn't take is refused with `INVALID_ARGS` (`tool`, `unknown`, `accepted`, `suggestions`, `index`). § "Org Path Resolution" documents `path-cache.json` (written only when changed; 30 minutes from its first save). The `BackendAdapter` contract is unchanged except that `getPermissions` results gain the version-2 fields and adapters should construct them with `permissions.js`; `writeBatch` failure entries carry the error's details. `contract_version` stays `2.0.0`. Shared library additions used by both adapters: `errors.js` (`CreateDeniedError`, `DuplicateFileError`, `RevisionConflictError`'s `extra`, `BackendError`'s `details`, `classify403`, `errorReason`, `responseForUnknownError`), `arg-check.js`, `path-cache.js`, `trace.js` (`AIFS_VERBOSE=1` path-resolution trace), `permissions.js`, `exec-util.js` (`stripDebugFields`).

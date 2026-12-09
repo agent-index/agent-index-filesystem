@@ -16,10 +16,43 @@
  *   await startServer(adapter, config);
  */
 
-export { initEnvironment } from './env.js';
+export { initEnvironment, isSandboxedEnv } from './env.js';
 export { testDomainReachability, testAllDomains } from './network.js';
 export { loadConfig } from './config.js';
 export { createServer, startServer } from './server.js';
+export { classifyRefreshError, refreshNeedsAuth, classifyTokenResponse } from './refresh-errors.js';
+export {
+  startSignIn,
+  completeSignIn,
+  runAuthListener,
+  parseRedirect,
+  statesMatch,
+  probeListener,
+  stopListener,
+  installKeyFor,
+  AUTH_PORT,
+  LISTENER_FLAG,
+} from './sign-in.js';
+export { checkArgs, suggestArg, contentSources, ARG_ALIASES } from './arg-check.js';
+export {
+  PathCache,
+  loadPathCache,
+  savePathCache,
+  PATH_CACHE_FILENAME,
+  PATH_CACHE_MAX_AGE_MS,
+  PATH_CACHE_MAX_ENTRIES,
+  PATH_CACHE_SCHEMA,
+} from './path-cache.js';
+export { createTrace, NO_TRACE } from './trace.js';
+export {
+  PERMISSIONS_LISTING_VERSION,
+  listingVisible,
+  listingHidden,
+  hasOwnerOrEditor,
+  isListingV2,
+  HIDDEN_MESSAGE,
+} from './permissions.js';
+export { stripDebugFields, DEBUG_FIELDS } from './exec-util.js';
 export {
   resolveOrgMap,
   saveOrgMap,
@@ -38,13 +71,19 @@ export {
 } from './org-map.js';
 export {
   readPendingAuth,
+  readPendingAuthAny,
   writePendingAuth,
+  updatePendingAuth,
   clearPendingAuth,
   reusedAuthResponse,
   writeIdentity,
   readIdentity,
   memberHash,
   bootstrapState,
+  authStatusResponse,
+  isTransientAuth,
+  TRANSIENT_AUTH_REASONS,
+  PENDING_AUTH_MAX_AGE_MS,
 } from './session-state.js';
 export {
   AifsError,
@@ -57,4 +96,10 @@ export {
   AuthFailedError,
   BackendError,
   NotProvisionedError,
+  RevisionConflictError,
+  CreateDeniedError,
+  DuplicateFileError,
+  classify403,
+  errorReason,
+  responseForUnknownError,
 } from './errors.js';
