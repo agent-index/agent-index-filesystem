@@ -69,9 +69,14 @@ export class AuthFailedError extends AifsError {
 }
 
 export class BackendError extends AifsError {
-  constructor(message, originalError) {
+  /**
+   * @param details (2.4.0) merged into the response after originalMessage, so a
+   *   `reason` (rate limit, quota, file limit) reaches the caller.
+   */
+  constructor(message, originalError, details = {}) {
     super('BACKEND_ERROR', message, {
       originalMessage: originalError?.message,
+      ...(details || {}),
     });
   }
 }
@@ -79,13 +84,99 @@ export class BackendError extends AifsError {
 // ─── v2.0 errors (access control + revision-aware writes + search) ────
 
 export class RevisionConflictError extends AifsError {
-  constructor(path, expectedRevision, actualRevision) {
+  /**
+   * @param extra (2.4.0) merged into details after the three existing fields:
+   *   stage ('before_write' | 'after_write' | 'verify'), reason, and the restore
+   *   fields of the gdrive after-write check. extra.message, when given, replaces
+   *   the default message and is not copied into details.
+   */
+  constructor(path, expectedRevision, actualRevision, extra = {}) {
+    const { message, ...rest } = extra || {};
     super(
       'REVISION_CONFLICT',
-      `Revision mismatch at path: ${path}. Re-read, re-apply changes, and retry.`,
-      { path, expected_revision: expectedRevision, actual_revision: actualRevision }
+      message || `Revision mismatch at path: ${path}. Re-read, re-apply changes, and retry.`,
+      { path, expected_revision: expectedRevision, actual_revision: actualRevision, ...rest }
     );
   }
+}
+
+/** A create (file or folder) the backend refused for permission reasons (2.4.0, C2 #18). */
+export class CreateDeniedError extends AccessDeniedError {
+  constructor(folder, path) {
+    super(path, 'create');
+    this.message = `You don't have permission to create files in ${folder}.`;
+    this.details = { path, folder, action: 'create' };
+  }
+}
+
+/**
+ * A create that ended with two (or more) same-named files in one folder
+ * (2.4.0, E4). Our content was written: callers that don't know the code
+ * treat it as "maybe landed", which is correct.
+ */
+export class DuplicateFileError extends AifsError {
+  constructor({ path, folder, name, ours, others = [] } = {}) {
+    const list = Array.isArray(others) ? others : [others];
+    super(
+      'DUPLICATE_FILE',
+      `Another file named ${name} was created in ${folder} at the same moment as yours, so the folder now holds ${1 + list.length}. `
+        + `Yours is ${ours}; the other${list.length > 1 ? 's are' : ' is'} ${list.join(', ')}. Read them and merge them into one.`,
+      { path, folder, name, ours, others: list }
+    );
+  }
+}
+
+// ─── What a 403 means (2.4.0) ─────────────────────────────────────────
+
+const RATE_LIMIT_403 = new Set([
+  'rateLimitExceeded', 'userRateLimitExceeded', 'activityRateLimitExceeded', 'sharingRateLimitExceeded',
+]);
+const QUOTA_403 = new Set([
+  'storageQuotaExceeded', 'teamDriveFileLimitExceeded', 'numChildrenInNonRootLimitExceeded',
+  'dailyLimitExceeded', 'quotaLimitReached',
+]);
+
+/** The backend's reason for an error: Drive's errors[0].reason, else Graph's error.code. */
+export function errorReason(err) {
+  const str = (v) => (typeof v === 'string' && v ? v : undefined);
+  return str(err?.errors?.[0]?.reason)
+    ?? str(err?.response?.data?.error?.errors?.[0]?.reason)
+    ?? str(err?.body?.error?.code)
+    ?? str(err?.response?.data?.error?.code);
+}
+
+/**
+ * The one place that decides what a 403 means (2.4.0):
+ *   'rate_limit'  rate-limit reasons (retry once, then BACKEND_ERROR with reason)
+ *   'quota'       quota and file-limit reasons (BACKEND_ERROR with reason)
+ *   'permission'  every other reason, and no reason (a refusal: ACCESS_DENIED,
+ *                 CreateDeniedError or backend_refused)
+ */
+export function classify403(err) {
+  const reason = errorReason(err);
+  if (reason && RATE_LIMIT_403.has(reason)) return 'rate_limit';
+  if (reason && QUOTA_403.has(reason)) return 'quota';
+  return 'permission';
+}
+
+/**
+ * The executor's backstop for an error that is not an AifsError (2.4.0, C2 #18):
+ * a raw backend error becomes the standard response.
+ */
+export function responseForUnknownError(err, attemptedPath) {
+  const message = err?.message ?? String(err);
+  const status = err?.status ?? err?.response?.status ?? (Number.isInteger(err?.code) ? err.code : undefined);
+  const withPath = attemptedPath ? { path: attemptedPath } : {};
+  if (status === 403) {
+    if (classify403(err) === 'permission') {
+      return { error: 'ACCESS_DENIED', message: `Permission denied: ${message}`, ...withPath };
+    }
+    return { error: 'BACKEND_ERROR', message, reason: errorReason(err) ?? null, ...withPath };
+  }
+  if (status === 401) {
+    return { error: 'NOT_AUTHENTICATED', reason: 'expired', needs_auth: true, message };
+  }
+  return { error: 'BACKEND_ERROR', message, ...withPath };
 }
 
 export class InvalidSubjectError extends AifsError {
