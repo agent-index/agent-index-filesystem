@@ -28,6 +28,26 @@ const KNOWN_CA_PATHS = [
 
 let _initialized = false;
 
+/**
+ * Whether we're running inside a sandbox whose loopback the member's browser
+ * can't reach (Cowork container, CI, remote containers), so a sign-in must use
+ * the paste flow instead of the local listener (2.4.0; moved here from gdrive's
+ * private _isSandboxedEnv, same precedence):
+ *   1. AIFS_SANDBOXED: "1"/"true" forces yes, "0"/"false" forces no
+ *   2. COWORK === "1" or COWORK_SESSION set
+ *   3. CI "true"/"1"
+ *   4. cwd under /sessions/ (Cowork's mount point)
+ */
+export function isSandboxedEnv(env = process.env, cwd = process.cwd()) {
+  const explicit = env.AIFS_SANDBOXED;
+  if (explicit === '1' || /^true$/i.test(explicit || '')) return true;
+  if (explicit === '0' || /^false$/i.test(explicit || '')) return false;
+  if (env.COWORK === '1' || env.COWORK_SESSION) return true;
+  if (env.CI === 'true' || env.CI === '1') return true;
+  if (typeof cwd === 'string' && cwd.startsWith('/sessions/')) return true;
+  return false;
+}
+
 export function initEnvironment() {
   if (_initialized) return;
   _initialized = true;
