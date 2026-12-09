@@ -5,6 +5,7 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { AifsError } from './errors.js';
+import { startSignIn, completeSignIn } from './sign-in.js';
 
 /**
  * Tool definitions for the AIFS MCP server.
@@ -145,7 +146,11 @@ const TOOLS = [
         },
         auth_code: {
           type: 'string',
-          description: 'Authorization code from OAuth callback (used with action="complete")',
+          description: 'The whole address from the browser\'s address bar after signing in (it carries code and state); used with action="complete". A bare code is refused.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'With action="start": start a fresh sign-in instead of returning the one already waiting.',
         },
       },
       required: [],
@@ -183,7 +188,7 @@ export function createServer(adapter, config) {
     const { name, arguments: args } = request.params;
 
     try {
-      const result = await routeToolCall(adapter, name, args || {});
+      const result = await routeToolCall(adapter, name, args || {}, config);
       return {
         content: [
           {
@@ -226,7 +231,7 @@ export function createServer(adapter, config) {
 /**
  * Route a tool call to the appropriate adapter method.
  */
-async function routeToolCall(adapter, toolName, args) {
+export async function routeToolCall(adapter, toolName, args, config) {
   switch (toolName) {
     case 'aifs_read':
       return adapter.read(args.path);
@@ -261,11 +266,14 @@ async function routeToolCall(adapter, toolName, args) {
       return adapter.getAuthStatus();
 
     case 'aifs_authenticate': {
-      const action = args.action || 'start';
+      // 2.4.0: through the shared sign-in flow (sign-in.js), as the executors do.
+      // This MCP entry has no listener mode, so listenerEntry is null: always paste.
+      const action = args.action || (args.auth_code ? 'complete' : 'start');
+      const credentialStore = config?.auth?.credentialStore;
       if (action === 'start') {
-        return adapter.startAuth();
+        return startSignIn({ adapter, credentialStore, force: !!args.force, listenerEntry: null });
       } else if (action === 'complete') {
-        return adapter.completeAuth(args.auth_code);
+        return completeSignIn({ adapter, credentialStore, auth_code: args.auth_code });
       }
       throw new AifsError('BACKEND_ERROR', `Unknown auth action: ${action}`);
     }
